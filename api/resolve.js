@@ -62,6 +62,21 @@ function readName(url) {
   } catch { return null; }
 }
 
+// Some shared links resolve to an address search rather than a place page.
+// Those carry no coordinates, but they do carry the exact postal address,
+// which is every bit as good for directions and can never be misread.
+function readAddress(url) {
+  try {
+    const m = String(url).match(/[?&]q=([^&]+)/);
+    if (!m) return null;
+    const a = decodeURIComponent(m[1].replace(/\+/g, " ")).trim();
+    if (!a) return null;
+    if (/^-?\d+(\.\d+)?\s*,\s*-?\d+(\.\d+)?$/.test(a)) return null;  // coordinates, handled elsewhere
+    if (a.length < 4) return null;
+    return a.slice(0, 200);
+  } catch { return null; }
+}
+
 export default async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
 
@@ -81,11 +96,13 @@ export default async function handler(req, res) {
   let url = start.toString();
   let found = null;
   let name = null;
+  let address = null;
 
   try {
     for (let hop = 0; hop < 6; hop++) {
       found = readCoords(url);
       name = name || readName(url);
+      address = address || readAddress(url);
       if (found) break;
 
       const r = await fetch(url, {
@@ -105,6 +122,7 @@ export default async function handler(req, res) {
           const body = (await r.text()).slice(0, 200000);
           found = readCoords(body) || null;
           name = name || readName(body);
+          address = address || readAddress(body);
         }
         break;
       }
@@ -115,15 +133,20 @@ export default async function handler(req, res) {
     return res.status(200).json({ ok: false, error: "lookup failed" });
   }
 
-  if (!found) return res.status(200).json({ ok: false, resolved: url, name: name || null });
+  // Useful means coordinates OR an exact address. Either one removes the
+  // guesswork; coordinates additionally allow working out what's near what.
+  if (!found && !address) {
+    return res.status(200).json({ ok: false, resolved: url, name: name || null });
+  }
 
   // A place never moves, so this can be cached for a very long time.
   res.setHeader("Cache-Control", "public, s-maxage=31536000, max-age=86400");
   return res.status(200).json({
     ok: true,
-    lat: found.lat,
-    lng: found.lng,
+    lat: found ? found.lat : null,
+    lng: found ? found.lng : null,
     name: name || null,
+    address: address || null,
     resolved: url,
   });
 }
