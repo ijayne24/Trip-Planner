@@ -72,6 +72,7 @@ const IconSparkle = ({ size = 18 }) => (<UIIcon size={size}><path d="M12 3.5 14 
 const IconChevron = ({ size = 18 }) => (<UIIcon size={size}><path d="m9 5 7 7-7 7"/></UIIcon>);
 const IconSearch = ({ size = 18 }) => (<UIIcon size={size}><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></UIIcon>);
 const IconPlane = ({ size = 18 }) => (<UIIcon size={size}><path d="M3 12.5 21 4l-4 8.5 4 8.5-18-8.5Z"/><path d="M8.5 10.7 21 4"/></UIIcon>);
+const IconCamera = ({ size = 18 }) => (<UIIcon size={size}><path d="M4 8h3l1.5-2h7L17 8h3v12H4z"/><circle cx="12" cy="13.5" r="3.4"/></UIIcon>);
 
 // ─── Brand mark — flamingo, used as the home / back-to-trips control ─────────
 const FlokkMark = ({ size = 24 }) => (
@@ -96,19 +97,187 @@ function cleanForMaps(title) {
 }
 
 // Build a Google Maps multi-stop directions URL — only uses real map links
-// ─── Day route ────────────────────────────────────────────────────────────────
-// Routes are built from NAMES, not saved links. Two reasons. A shortened
-// maps.app.goo.gl link cannot be used as a waypoint at all, which is why the old
-// version produced nonsense. And routing by name means a vague entry like
-// "Night at Shimokitazawa" is just as routable as a specific restaurant, so
-// nothing gets dropped and the day keeps its real shape.
+// ─── Sorting ideas into days ──────────────────────────────────────────────────
+// Two questions only: where is it, and how many places fit in a day. Nothing
+// here knows a restaurant from a temple, and nothing is ever invented. Ideas
+// Flokk can't place are left alone in the pool for you to deal with.
+
+// How packed a day is. Fewer stops means longer at each, so the times spread.
+const PACE = {
+  4: { label: "Slow",   times: ["10:00", "13:00", "15:30", "19:00"] },
+  6: { label: "Normal", times: ["09:30", "11:30", "13:30", "15:30", "18:00", "20:00"] },
+  8: { label: "Packed", times: ["09:00", "10:30", "12:00", "13:30", "15:00", "16:30", "18:30", "20:00"] },
+};
+const DEFAULT_PACE = 6;
+
+function kmBetween(a, b) {
+  const R = 6371, rad = d => d * Math.PI / 180;
+  const dLat = rad(b.lat - a.lat), dLng = rad(b.lng - a.lng);
+  const x = Math.sin(dLat / 2) ** 2 +
+            Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(x));
+}
+
+// Join pins within walking reach of one another, chaining outward, so a strip
+// of shops down one street ends up as one area rather than several.
+function clusterIdeas(items, reachKm) {
+  const groups = [];
+  items.forEach(it => {
+    const near = groups.filter(g => g.some(m => kmBetween(m.pt, it.pt) <= reachKm));
+    if (!near.length) { groups.push([it]); return; }
+    const merged = near.flat().concat([it]);
+    near.forEach(g => groups.splice(groups.indexOf(g), 1));
+    groups.push(merged);
+  });
+  return groups;
+}
+
+const AREA_STOP_WORDS = new Set([
+  "the","and","for","with","from","near","into","over","this","that","what","when",
+  "shop","shops","store","stores","market","cafe","café","bar","restaurant","park",
+  "street","station","museum","temple","shrine","hotel","tour","trip","visit",
+  "explore","morning","afternoon","evening","night","lunch","dinner","breakfast",
+  "coffee","drinks","food","good","best","some","main","city","centre","center",
+]);
+
+// Name an area from the words you already used. If three of five pins say
+// "Shibuya", the area is Shibuya. Your words, never an invented label.
+function nameArea(group) {
+  const explicit = group.map(g => (g.idea.area || "").trim()).filter(Boolean);
+  if (explicit.length) {
+    const tally = {};
+    explicit.forEach(a => { tally[a] = (tally[a] || 0) + 1; });
+    return Object.keys(tally).sort((x, y) => tally[y] - tally[x])[0];
+  }
+  const tally = {};
+  group.forEach(g => {
+    const text = [g.idea.title, g.idea.place].filter(Boolean).join(" ");
+    const seen = new Set();
+    text.split(/[^\p{L}\p{N}]+/u).forEach(w => {
+      const k = w.trim();
+      if (k.length < 4) return;
+      const low = k.toLowerCase();
+      if (AREA_STOP_WORDS.has(low) || seen.has(low)) return;
+      seen.add(low);
+      tally[k] = (tally[k] || 0) + 1;
+    });
+  });
+  const best = Object.keys(tally).filter(w => tally[w] > 1)
+    .sort((x, y) => tally[y] - tally[x] || x.length - y.length)[0];
+  if (best) return best;
+  // One place can name its own day. A group with nothing in common can't, and
+  // calling a five-stop day "Maguro Bito" would be misleading, so say nothing
+  // and let the day describe itself by size instead.
+  if (group.length === 1) {
+    const only = group[0].idea.title || "";
+    // Reuse the tidy-up the routes do, so "Day trip to Nakasendo" becomes Nakasendo.
+    return only ? (tidyPlaceName({ title: only }) || only) : null;
+  }
+  return null;
+}
+
+// What to call a day. Falls back to how many places are on it.
+function areaLabel(area, count) {
+  return area || `${count} places together`;
+}
+
+// Work out the plan without changing anything, so it can be previewed first.
+function planDays(ideas, tripDates, pace) {
+  const perDay = PACE[pace] ? pace : DEFAULT_PACE;
+  const dates = (tripDates || []).slice();
+
+  const movable = [], unplaceable = [], pending = [];
+  (ideas || []).forEach(idea => {
+    if (idea.category === "accommodation") return;   // stays are where you sleep, not stops
+    const ll = ideaCoords(idea);
+    if (!ll) {
+      // A link we haven't looked up yet is not the same as no link at all.
+      if ((idea.mapsUrl || "").trim()) pending.push(idea); else unplaceable.push(idea);
+      return;
+    }
+    const [lat, lng] = ll.split(",").map(Number);
+    movable.push({ idea, pt: { lat, lng } });
+  });
+
+  if (!dates.length || !movable.length) {
+    return { days: [], unplaceable, pending, spilled: [], dropped: [], areas: 0, pace: perDay };
+  }
+
+  const groups = clusterIdeas(movable, 1.2)
+    .map(g => ({ members: g, area: nameArea(g) }))
+    .sort((a, b) => b.members.length - a.members.length);
+
+  // Every area gets one day before any area gets a second, so a big area
+  // can't swallow the trip and strand a smaller one.
+  const allocation = new Map();
+  let left = dates.length;
+  groups.forEach(g => { if (left > 0) { allocation.set(g, 1); left--; } });
+  let growing = true;
+  while (left > 0 && growing) {
+    growing = false;
+    for (const g of groups) {
+      if (left <= 0) break;
+      const have = allocation.get(g) || 0;
+      if (!have) continue;
+      if (have * perDay < g.members.length) {
+        allocation.set(g, have + 1); left--; growing = true;
+      }
+    }
+  }
+
+  const days = [], spilled = [], dropped = [];
+  let dayIdx = 0;
+  groups.forEach(g => {
+    const give = allocation.get(g) || 0;
+    if (!give) { dropped.push({ area: g.area, items: g.members.map(m => m.idea) }); return; }
+    const pool = g.members.map(m => m.idea);
+    const share = Math.ceil(pool.length / give);
+    for (let d = 0; d < give; d++) {
+      const take = pool.splice(0, Math.min(share, perDay));
+      days.push({
+        date: dates[dayIdx++], area: g.area,
+        part: give > 1 ? d + 1 : 0, of: give,
+        slots: PACE[perDay].times.map((time, n) => ({ time, idea: take[n] || null })),
+      });
+    }
+    if (pool.length) spilled.push({ area: g.area, items: pool });
+  });
+
+  return { days, unplaceable, pending, spilled, dropped, areas: groups.length, pace: perDay };
+}
+
+// Turn a plan into the actual ideas list. Anything not placed loses its date
+// and goes back to the pool, so nothing is ever silently dropped.
+function applyPlan(ideas, plan) {
+  const placed = new Map();
+  plan.days.forEach(day => {
+    day.slots.forEach(s => {
+      if (s.idea) placed.set(s.idea.id, { date: day.date, time: s.time });
+    });
+  });
+  const untouched = new Set(
+    plan.unplaceable.concat(plan.pending || []).map(i => i.id)
+  );
+  return ideas.map(i => {
+    if (i.category === "accommodation") return i;
+    const hit = placed.get(i.id);
+    if (hit) return { ...i, date: hit.date, time: hit.time };
+    if (untouched.has(i.id)) return i;
+    return { ...i, date: "" };
+  });
+}
+
+// ─── Reading a place out of what you typed ────────────────────────────────────
+// Used to name the areas the sort finds, so a day is called Shibuya rather than
+// "Morning at Shibuya". Your words, tidied, never a label Flokk invented.
 
 // Leading filler people write in front of a place. "Morning at Ueno" is Ueno.
-const ROUTE_FILLER = [
+const TITLE_FILLER = [
   /^(early\s+)?(morning|afternoon|evening|night|sunrise|sunset)\s+(at|in|around)\s+/i,
   /^(breakfast|brunch|lunch|dinner|supper|drinks|coffee|tea|snacks?|dessert)\s+(at|in)\s+/i,
   /^(shopping|shop|stay|stroll|walk|wander|hang out|chill|relax)\s+(at|in|around|through)\s+/i,
   /^(explore|visit|see|check out|try|discover|browse|revisit)\s+/i,
+  /^(a\s+)?(day\s+)?(trip|excursion|outing)\s+(to|out to|around)\s+/i,
   /^(go|head|let'?s)\s+(to|for|out to)?\s*/i,
 ];
 
@@ -175,8 +344,15 @@ async function resolveMapLink(url) {
     clearTimeout(timer);
     if (!r.ok) return null;
     const data = await r.json();
-    if (!data || !data.ok || !isFinite(data.lat) || !isFinite(data.lng)) return null;
-    const hit = { lat: data.lat, lng: data.lng, name: data.name || null };
+    if (!data || !data.ok) return null;
+    const hasCoords = isFinite(data.lat) && isFinite(data.lng) && data.lat !== null;
+    if (!hasCoords && !data.address) return null;
+    const hit = {
+      lat: hasCoords ? data.lat : null,
+      lng: hasCoords ? data.lng : null,
+      name: data.name || null,
+      address: data.address || null,
+    };
     cache[key] = hit;
     writeLinkCache(cache);
     return hit;
@@ -186,9 +362,9 @@ async function resolveMapLink(url) {
   }
 }
 
-// The text Google should look for. The place field wins when it's filled,
+// A place name from what you typed. The place field wins when it's filled,
 // because it's more specific than a conversational title.
-function routeName(idea) {
+function tidyPlaceName(idea) {
   if (!idea) return null;
   const place = (idea.place || "").trim();
   if (place) return place;
@@ -199,66 +375,13 @@ function routeName(idea) {
   if (!t) return null;
   for (let pass = 0; pass < 2; pass++) {
     let changed = false;
-    for (const re of ROUTE_FILLER) {
+    for (const re of TITLE_FILLER) {
       const next = t.replace(re, "").replace(/^[^\p{L}\p{N}]+/u, "").trim();
       if (next !== t && next.length >= 2) { t = next; changed = true; break; }
     }
     if (!changed) break;
   }
   return t.length >= 2 ? t : null;
-}
-
-// Only ideas with a saved map link go in a route. A vague entry like "Night at
-// Shimokitazawa" is real planning, but sending it to Google guesses, and a wrong
-// guess is worse than leaving it out. Those are counted and mentioned, not routed.
-function dayRouteStops(ideas, date) {
-  const onDay = (ideas || [])
-    .filter(i => i.date === date && i.category !== "accommodation")
-    .sort((a, b) => (a.time || "99") > (b.time || "99") ? 1 : -1);
-
-  const stops = [];
-  let skipped = 0;
-  for (const i of onDay) {
-    if (!(i.mapsUrl && i.mapsUrl.trim())) { skipped++; continue; }
-    // Exact coordinates beat any name. Otherwise use what you've told us the
-    // place is called, which you can correct once and it sticks.
-    const coords = ideaCoords(i);
-    const name = routeName(i);
-    const value = coords || name;
-    if (!value) { skipped++; continue; }
-    stops.push({
-      id: i.id, value, name, title: i.title, time: i.time,
-      category: i.category, exact: !!coords, mapsUrl: i.mapsUrl,
-    });
-  }
-  stops.skipped = skipped;
-  return stops;
-}
-
-function dirUrl(names, mode) {
-  const p = new URLSearchParams();
-  p.set("api", "1");
-  p.set("origin", names[0]);
-  p.set("destination", names[names.length - 1]);
-  const mid = names.slice(1, -1);
-  if (mid.length) p.set("waypoints", mid.join("|"));
-  p.set("travelmode", mode || "walking");
-  return `https://www.google.com/maps/dir/?${p.toString()}`;
-}
-
-// Phones only honour three waypoints in a directions link (five stops in total),
-// desktop honours nine. Rather than silently losing stops, a long day splits.
-function routeLegs(names, mode, perLeg) {
-  const max = perLeg || 5;
-  if (names.length < 2) return [];
-  const legs = [];
-  let i = 0;
-  while (i < names.length - 1) {
-    const slice = names.slice(i, i + max);
-    legs.push({ url: dirUrl(slice, mode), names: slice });
-    i += slice.length - 1;   // the last stop of a leg is the first of the next
-  }
-  return legs;
 }
 
 // Detect which map app a URL leads to
@@ -388,6 +511,316 @@ function guessCategory(text) {
   for (const [cat, re] of CATEGORY_HINTS) if (re.test(text)) return cat;
   return null;
 }
+
+// ─── Reading bookings off a screenshot ────────────────────────────────────────
+// Free, in-browser OCR. Nothing is uploaded anywhere and no API key is needed:
+// Tesseract runs inside the phone. The library is only fetched the first time
+// someone actually scans something, so everybody else pays nothing for it.
+// Its language data caches in IndexedDB, never in localStorage, so saved trips
+// cannot be touched by it.
+const TESSERACT_URL = "https://cdn.jsdelivr.net/npm/tesseract.js@7.0.0/dist/tesseract.min.js";
+let _tessLoad = null;
+
+function loadTesseract() {
+  if (typeof window !== "undefined" && window.Tesseract) return Promise.resolve(window.Tesseract);
+  if (_tessLoad) return _tessLoad;
+  _tessLoad = new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    s.src = TESSERACT_URL;
+    s.async = true;
+    s.onload = () => window.Tesseract
+      ? resolve(window.Tesseract)
+      : reject(new Error("The text reader loaded but did not start."));
+    s.onerror = () => { _tessLoad = null; reject(new Error("Could not download the text reader. Check your connection and try again.")); };
+    document.head.appendChild(s);
+  });
+  return _tessLoad;
+}
+
+// Phone photos are far bigger than OCR needs; shrinking the giants keeps a
+// scan quick and keeps memory down on older phones.
+function prepareImage(file, maxEdge = 2400) {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      const longest = Math.max(img.width, img.height);
+      if (longest <= maxEdge) { resolve({ src: url, revoke: () => URL.revokeObjectURL(url) }); return; }
+      const k = maxEdge / longest;
+      const c = document.createElement("canvas");
+      c.width = Math.round(img.width * k);
+      c.height = Math.round(img.height * k);
+      c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url);
+      const small = c.toDataURL("image/jpeg", 0.92);
+      resolve({ src: small, revoke: () => {} });
+    };
+    img.onerror = () => resolve({ src: url, revoke: () => URL.revokeObjectURL(url) });
+    img.src = url;
+  });
+}
+
+const OCR_MONTHS = { jan:1, feb:2, mar:3, apr:4, may:5, jun:6, jul:7, aug:8, sep:9, sept:9, oct:10, nov:11, dec:12 };
+const OCR_MONTH_RE = "jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec";
+const OCR_CURRENCIES = ["SGD","JPY","USD","EUR","GBP","KRW","THB","MYR","AUD","HKD","TWD","IDR","PHP","VND","CNY","INR","CHF","CAD","NZD","AED"];
+const pad2 = n => String(n).padStart(2, "0");
+
+// Every date in a line, left to right, as ISO strings. fallbackYear covers
+// confirmations that print "15 Mar" with no year on it.
+function ocrDates(line, fallbackYear) {
+  const out = [];
+  const push = (y, m, d) => {
+    if (!(m >= 1 && m <= 12) || !(d >= 1 && d <= 31)) return;
+    const iso = `${y}-${pad2(m)}-${pad2(d)}`;
+    if (!out.includes(iso)) out.push(iso);
+  };
+  let re = /\b(\d{4})-(\d{1,2})-(\d{1,2})\b/g, m;
+  while ((m = re.exec(line))) push(+m[1], +m[2], +m[3]);
+  re = new RegExp(`\\b(\\d{1,2})\\s*(?:st|nd|rd|th)?\\s+(${OCR_MONTH_RE})[a-z]*\\.?,?\\s*(\\d{4})?`, "gi");
+  while ((m = re.exec(line))) push(m[3] ? +m[3] : fallbackYear, OCR_MONTHS[m[2].toLowerCase()], +m[1]);
+  re = new RegExp(`\\b(${OCR_MONTH_RE})[a-z]*\\.?\\s+(\\d{1,2})\\s*(?:st|nd|rd|th)?,?\\s*(\\d{4})?`, "gi");
+  while ((m = re.exec(line))) push(m[3] ? +m[3] : fallbackYear, OCR_MONTHS[m[1].toLowerCase()], +m[2]);
+  re = /\b(\d{1,2})[/.](\d{1,2})[/.](\d{2,4})\b/g;   // day first
+  while ((m = re.exec(line))) { let y = +m[3]; if (y < 100) y += 2000; push(y, +m[2], +m[1]); }
+  return out;
+}
+
+function ocrTimes(line) {
+  const out = [];
+  const re = /\b([01]?\d|2[0-3])[:.]([0-5]\d)\s*(am|pm)?\b/gi;
+  let m;
+  while ((m = re.exec(line))) {
+    let h = +m[1];
+    const ap = (m[3] || "").toLowerCase();
+    if (ap === "pm" && h < 12) h += 12;
+    if (ap === "am" && h === 12) h = 0;
+    const t = `${pad2(h)}:${m[2]}`;
+    if (!out.includes(t)) out.push(t);
+  }
+  return out;
+}
+
+// A flight number needs the word "flight" near it, or a line of its own,
+// otherwise postcodes and fare classes get read as flights.
+function ocrFlight(line) {
+  const m = line.match(/\b([A-Z]{2}|[A-Z]\d|\d[A-Z])\s?(\d{1,4}[A-Z]?)\b/);
+  if (!m) return null;
+  if (!/flight|flt\b|\bno\.?\b/i.test(line) && !/^\s*[A-Z]{2}\s?\d{2,4}\s*$/.test(line)) return null;
+  return m[1] + m[2];
+}
+
+function ocrMoney(line) {
+  for (const c of OCR_CURRENCIES) {
+    const re = new RegExp(`\\b${c}\\b[\\s:]*([\\d.,]+)|([\\d.,]+)\\s*\\b${c}\\b`, "i");
+    const m = line.match(re);
+    if (!m) continue;
+    const raw = (m[1] || m[2] || "").replace(/,/g, "").replace(/\.$/, "");
+    if (!/\d/.test(raw)) continue;
+    return { currency: c, cost: raw };
+  }
+  return null;
+}
+
+const OCR_REF_LABEL = "booking\\s*(?:reference|ref|code|number|no\\.?|id)|confirmation\\s*(?:number|no\\.?|code|id)|reservation\\s*(?:number|no\\.?|code|id)|reference|pnr|record\\s*locator";
+
+// References mix letters and digits, or are a run of digits. Never a date,
+// a time, or an ordinary word.
+function ocrRefToken(s) {
+  const v = String(s || "").trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9 -]{3,27}$/.test(v)) return null;
+  if (!/\d/.test(v)) return null;
+  if (new RegExp(`\\b(${OCR_MONTH_RE})`, "i").test(v)) return null;
+  if (ocrDates(v, 2000).length || ocrTimes(v).length) return null;
+  if (v.replace(/[\s-]/g, "").length < 4) return null;
+  return v.toUpperCase().replace(/\s{2,}/g, " ");
+}
+
+// The value sits beside its label, or — just as often — on the line under it.
+function ocrRef(line, next) {
+  const m = line.match(new RegExp(`\\b(?:${OCR_REF_LABEL})\\b\\s*[:#-]?\\s*([A-Za-z0-9][A-Za-z0-9 -]{3,27})`, "i"));
+  if (m) { const v = ocrRefToken(m[1]); if (v) return v; }
+  if (new RegExp(`^\\s*(?:${OCR_REF_LABEL})\\s*:?\\s*$`, "i").test(line)) return ocrRefToken(next);
+  return null;
+}
+
+const ocrTitleish = s =>
+  s && s.length >= 3 && s.length <= 40 &&
+  /^[A-Z]/.test(s) && /[a-z]/.test(s) &&
+  !/\d{3}/.test(s) &&
+  !/^(flight|date|depart|arrive|cabin|baggage|from|until|total|guests|room|passenger)\b/i.test(s);
+
+// Two place names with an arrow between them. The arrow glyph comes out of
+// OCR as >, B, ¥ or nothing predictable, so any short run of junk will do.
+function ocrRoute(line) {
+  const m = line.match(/^(.{3,40}?)\s+[^A-Za-z0-9\s]{0,3}[>→BY¥|]?[^A-Za-z0-9\s]{0,3}\s+(.{3,40})$/);
+  if (!m) return null;
+  if (/\b(flight|date|depart|arrive|check)\b/i.test(line)) return null;
+  const from = m[1].trim().replace(/[^A-Za-z0-9\s'().-]+$/, "").trim();
+  const to = m[2].trim().replace(/^[^A-Za-z0-9]+/, "").trim();
+  if (!ocrTitleish(from) || !ocrTitleish(to)) return null;
+  return { from, to };
+}
+
+function ocrKind(text) {
+  const t = text.toLowerCase();
+  if (/\b(airlines|airways|e-?ticket|boarding pass|boarding|baggage allowance|pnr)\b/.test(t) ||
+      /\bflight\s+[a-z]{2}\s?\d/.test(t)) return "flight";
+  if (/check-?in|check-?out|\d+\s*nights?|booking\.com|agoda|airbnb|hotel|ryokan|hostel|guesthouse/.test(t)) return "accommodation";
+  if (/\b(shinkansen|platform|coach|carriage|rail pass|train|ferry|bus terminal)\b/.test(t)) return "transport";
+  return null;
+}
+
+function ocrStayName(lines) {
+  const strong = /\b(hotel|ryokan|hostel|inn|resort|guesthouse|guest house|residence|apartments?|villa|lodge|suites?|house)\b/i;
+  for (const l of lines.slice(0, 14)) {
+    const s = l.trim();
+    if (s.length < 4 || s.length > 50) continue;
+    if (/booking\.com|agoda|airbnb|expedia|hotels\.com|confirmed|^your\b/i.test(s)) continue;
+    if (strong.test(s)) return s;
+  }
+  for (const l of lines.slice(0, 8)) {
+    const s = l.trim();
+    if (ocrTitleish(s) && !/booking\.com|agoda|airbnb|confirmed/i.test(s)) return s;
+  }
+  return "";
+}
+
+// Turns OCR text into draft ideas. Everything here is a guess: OCR gets dates
+// right and digits wrong, so nothing it returns is saved without confirming.
+function scanBooking(rawText, opts) {
+  const o = opts || {};
+  const year = o.year || new Date().getFullYear();
+  const lines = String(rawText || "").split(/\r?\n/).map(l => l.replace(/\s+/g, " ").trim()).filter(Boolean);
+  const text = lines.join("\n");
+  const kind = ocrKind(text);
+
+  let ref = null, money = null;
+  lines.forEach((l, i) => {
+    if (!ref) ref = ocrRef(l, lines[i + 1]);
+    if (!money && /total|amount|fare|price|paid|charge|cost/i.test(l)) money = ocrMoney(l);
+  });
+  if (!money) for (const l of lines) { const m = ocrMoney(l); if (m) { money = m; break; } }
+
+  const notes = ref ? "Ref " + ref : "";
+  const base = () => ({
+    id: uid(),
+    category: "misc", title: "", date: "", checkOut: "", time: "", place: "",
+    mapsUrl: "", infoUrl: "", notes,
+    cost: money ? money.cost : "", currency: money ? money.currency : (o.currency || "SGD"),
+    bookedStatus: "booked", splitBetween: [], paidBy: "",
+    flightNum: "", departTerminal: "", arrivalDate: "", arrivalTime: "", arrivalAirport: "",
+  });
+
+  const drafts = [];
+
+  if (kind === "flight") {
+    const marks = [];
+    lines.forEach((l, i) => { const f = ocrFlight(l); if (f) marks.push({ i, flightNum: f }); });
+    const segments = marks.length
+      ? marks.map((mk, n) => ({ ...mk, from: mk.i, to: n + 1 < marks.length ? marks[n + 1].i : lines.length }))
+      : [{ i: 0, flightNum: "", from: 0, to: lines.length }];
+
+    segments.forEach(seg => {
+      const d = base();
+      d.category = "flight";
+      d.flightNum = seg.flightNum;
+
+      let route = null;
+      for (let i = seg.from; i >= Math.max(0, seg.from - 4) && !route; i--) route = ocrRoute(lines[i]);
+      for (let i = seg.from; i < seg.to && !route; i++) route = ocrRoute(lines[i]);
+
+      for (let i = seg.from; i < seg.to; i++) {
+        const l = lines[i];
+        const ds = ocrDates(l, year), ts = ocrTimes(l);
+        if (/\barriv/i.test(l)) {
+          if (ts.length && !d.arrivalTime) d.arrivalTime = ts[0];
+          if (ds.length && !d.arrivalDate) d.arrivalDate = ds[0];
+        } else if (/\bdepart|\bdep\b|\bboarding\b/i.test(l)) {
+          if (ts.length && !d.time) d.time = ts[0];
+          if (ds.length && !d.date) d.date = ds[0];
+        } else if (/\bdate\b/i.test(l)) {
+          if (ds.length && !d.date) d.date = ds[0];
+        } else {
+          if (ds.length && !d.date) d.date = ds[0];
+          if (ts.length && !d.time) d.time = ts[0];
+        }
+        const t = /terminal\s*[:\-]?\s*([A-Z0-9]{1,3})\b/i.exec(l);
+        if (t && !d.departTerminal) d.departTerminal = t[1];
+      }
+
+      if (route) {
+        d.title = (d.flightNum ? d.flightNum + " " : "") + route.from + " → " + route.to;
+        d.place = route.from;
+        d.arrivalAirport = route.to;
+      } else {
+        d.title = d.flightNum ? "Flight " + d.flightNum : "Flight";
+      }
+      drafts.push(d);
+    });
+  } else if (kind === "accommodation") {
+    const d = base();
+    d.category = "accommodation";
+    d.title = ocrStayName(lines) || "Stay";
+
+    // A two-column check-in / check-out block reads as a row of labels and
+    // then a row of dates, so the value may be on the line underneath.
+    let ci = "", co = "";
+    lines.forEach((l, i) => {
+      const hasIn = /check-?\s?in/i.test(l), hasOut = /check-?\s?out/i.test(l);
+      if (!hasIn && !hasOut) return;
+      const here = ocrDates(l, year);
+      const next = lines[i + 1] ? ocrDates(lines[i + 1], year) : [];
+      const pool = here.length ? here : next;
+      if (hasIn && hasOut) { if (!ci) ci = pool[0] || ""; if (!co) co = pool[1] || ""; }
+      else if (hasIn && !ci) ci = pool[0] || "";
+      else if (hasOut && !co) co = pool[0] || "";
+    });
+    if (!ci || !co) {
+      const all = [];
+      lines.forEach(l => ocrDates(l, year).forEach(x => { if (!all.includes(x)) all.push(x); }));
+      all.sort();
+      if (all.length >= 2) { ci = ci || all[0]; co = co || all[all.length - 1]; }
+      else if (all.length === 1) ci = ci || all[0];
+    }
+    if (ci && co && co <= ci) co = "";
+    d.date = ci; d.checkOut = co;
+
+    for (const l of lines) {
+      const t = /from\s+(\d{1,2}[:.]\d{2})/i.exec(l);
+      if (t) { d.time = ocrTimes(t[1])[0] || ""; break; }
+    }
+    const addr = lines.find(l => /\d.*,.*[A-Za-z]{3}/.test(l) && /city|ku|chome|street|st\.|road|rd\.|ave|avenue|dori|japan|korea|singapore|thailand/i.test(l));
+    if (addr) d.place = addr;
+    drafts.push(d);
+  } else {
+    const d = base();
+    d.category = kind === "transport" ? "transport" : "misc";
+    const all = [];
+    lines.forEach(l => ocrDates(l, year).forEach(x => { if (!all.includes(x)) all.push(x); }));
+    const t = lines.map(ocrTimes).find(x => x.length);
+    d.date = all[0] || "";
+    d.time = t ? t[0] : "";
+    d.title = lines.find(l => ocrTitleish(l)) || "Booking";
+    drafts.push(d);
+  }
+
+  // One confirmation quotes one total. Repeating it on every leg would double
+  // it in the budget sheet.
+  drafts.forEach((d, i) => { if (i > 0) d.cost = ""; });
+
+  return { kind, ref, money, drafts, text };
+}
+
+// Every date a set of drafts wants to use, so the sheet can say which ones
+// fall outside the trip and offer to stretch it.
+function draftDates(drafts) {
+  const out = [];
+  (drafts || []).forEach(d => {
+    [d.date, d.checkOut, d.arrivalDate].forEach(x => { if (x && !out.includes(x)) out.push(x); });
+  });
+  return out.sort();
+}
+
 
 // Works out what a pasted link is and which fields it should fill.
 // Returns { patch, note } or null when the paste is ordinary text.
@@ -545,155 +978,384 @@ function StayCalendar({ tripDates, checkIn, checkOut, onChange }) {
 }
 
 // ─── IdeaForm modal ───────────────────────────────────────────────────────────
-// ─── Day route sheet ──────────────────────────────────────────────────────────
-// Shows what Flokk is about to send Google before it sends it, because a
-// conversational title can land in the wrong part of the country and you want
-// to catch that here rather than in Tokyo. Tap any stop to leave it out.
-const ROUTE_MODES = [
-  { id: "walking", label: "Walk" },
-  { id: "transit", label: "Transit" },
-  { id: "driving", label: "Drive" },
-];
+// ─── Sort sheet ───────────────────────────────────────────────────────────────
+// Shows what the sort is about to do before it does it, and what it won't touch.
 
-function DayRouteSheet({ stops, dateLabel, isMobile, skipped, onClose, onFixStop, onResolved }) {
-  const [mode, setMode] = useState("walking");
-  const [dropped, setDropped] = useState(() => new Set());
-  const [editing, setEditing] = useState(null);   // id of the stop being corrected
-  const [draft, setDraft] = useState("");
+// ─── ScanSheet ────────────────────────────────────────────────────────────────
+// Reads booking and flight screenshots and offers what it found as drafts.
+// It never saves anything by itself. OCR is reliable about dates and
+// unreliable about digits — on a photo of a screen a flight number lost a
+// letter and a departure time shifted by three minutes — so the sheet shows
+// its working and waits to be told it got it right.
+function ScanSheet({ files, tripDates, currency, onAdd, onClose, onWidenDates }) {
+  const [stage, setStage] = useState("reading");       // reading | review | error
+  const [status, setStatus] = useState("Getting ready");
+  const [pct, setPct] = useState(0);
+  const [drafts, setDrafts] = useState([]);
+  const [raw, setRaw] = useState("");
+  const [showRaw, setShowRaw] = useState(false);
+  const [err, setErr] = useState("");
+  const [skip, setSkip] = useState({});               // draft id -> left out
+  const alive = useRef(true);
 
-  // Quietly work out where the un-pinpointed stops actually are. No spinner and
-  // no status text: either the exact tags appear or nothing changes.
-  //
-  // The list is captured once when the sheet opens. Deriving it from `stops`
-  // instead would rebuild it after every result, which restarts this loop and
-  // cancels the requests already in flight, so only every other link resolves.
-  const toResolve = useRef(null);
-  if (toResolve.current === null) {
-    toResolve.current = stops.filter(s => !s.exact && s.mapsUrl).map(s => ({ id: s.id, url: s.mapsUrl }));
-  }
+  useEffect(() => () => { alive.current = false; }, []);
+
   useEffect(() => {
-    const list = toResolve.current;
-    if (!list || !list.length || !onResolved) return;
-    let cancelled = false;
+    const list = Array.from(files || []);
+    if (!list.length) { onClose(); return; }
+    let worker = null;
+
+    const friendly = (s) => {
+      const t = (s || "").toLowerCase();
+      if (t.includes("recogniz")) return "Reading your screenshot";
+      if (t.includes("traineddata") || t.includes("lang")) return "Downloading the text reader (first time only)";
+      if (t.includes("core") || t.includes("initializ") || t.includes("load")) return "Getting the text reader ready";
+      return "Working";
+    };
+
     (async () => {
-      for (const item of list) {
-        if (cancelled) break;
-        const hit = await resolveMapLink(item.url);
-        if (hit && !cancelled) onResolved(item.id, hit.lat, hit.lng);
+      try {
+        setStatus("Downloading the text reader (first time only)");
+        const T = await loadTesseract();
+        if (!alive.current) return;
+        worker = await T.createWorker("eng", 1, {
+          logger: m => {
+            if (!alive.current) return;
+            setStatus(friendly(m.status));
+            setPct(Math.round((m.progress || 0) * 100));
+          },
+        });
+        if (!alive.current) return;
+
+        const found = [], texts = [];
+        const year = tripDates && tripDates.length
+          ? Number(tripDates[0].slice(0, 4))
+          : new Date().getFullYear();
+
+        for (const file of list) {
+          if (!alive.current) return;
+          const prepared = await prepareImage(file);
+          try {
+            const { data } = await worker.recognize(prepared.src);
+            if (!alive.current) return;
+            texts.push(data.text);
+            const scan = scanBooking(data.text, { year, currency });
+            scan.drafts.forEach(d => found.push(d));
+          } finally {
+            prepared.revoke();
+          }
+        }
+
+        if (!alive.current) return;
+        setRaw(texts.join("\n\n———\n\n"));
+        setDrafts(found);
+        setStage("review");
+      } catch (e) {
+        if (!alive.current) return;
+        setErr((e && e.message) || "Something went wrong reading that.");
+        setStage("error");
+      } finally {
+        if (worker) { try { await worker.terminate(); } catch {} }
       }
     })();
-    return () => { cancelled = true; };
-  }, [onResolved]);
+  }, []);   // runs once: the screenshots to read are fixed when the sheet opens
 
-  const chosen = stops.filter(s => !dropped.has(s.id));
-  const names = chosen.map(s => s.value);
-  const legs = routeLegs(names, mode, isMobile ? 5 : 10);
+  const patch = (id, k, v) => setDrafts(ds => ds.map(d => d.id === id ? { ...d, [k]: v } : d));
+  const keeping = drafts.filter(d => !skip[d.id]);
 
-  const startEdit = s => { setEditing(s.id); setDraft(s.name || s.title || ""); };
-  const commitEdit = () => {
-    if (editing && onFixStop) onFixStop(editing, draft.trim());
-    setEditing(null);
+  // Dates the screenshots want that the trip does not cover yet.
+  const wanted = draftDates(keeping);
+  const have = tripDates || [];
+  const outside = wanted.filter(d => !have.includes(d));
+
+  // Two different situations, and unioning blindly gets one of them badly
+  // wrong: a March flight added to a December trip would propose a nine-month
+  // trip. If the booking overlaps the trip, widen the trip to reach it. If the
+  // booking is somewhere else entirely, the booking IS the trip.
+  const union = [...have, ...wanted].sort();
+  const unionFrom = union[0], unionTo = union[union.length - 1];
+  const spanFrom = wanted[0], spanTo = wanted[wanted.length - 1];
+  const overlaps = wanted.some(d => have.includes(d));
+  const unionSane = unionFrom && dateRange(unionFrom, unionTo).length <= 60;
+  const replace = !have.length || !overlaps || !unionSane;
+  const newFrom = replace ? spanFrom : unionFrom;
+  const newTo = replace ? spanTo : unionTo;
+
+  // A date the trip doesn't cover still has to be visible in its dropdown,
+  // otherwise the field looks empty and the scan looks broken.
+  const dateOptions = (val) => {
+    const opts = (tripDates || []).slice();
+    if (val && !opts.includes(val)) opts.unshift(val);
+    return opts;
   };
-
-  const toggle = id => setDropped(prev => {
-    const next = new Set(prev);
-    if (next.has(id)) next.delete(id); else next.add(id);
-    return next;
-  });
 
   return (
     <div style={styles.overlay} onClick={onClose}>
-      <div style={styles.routeSheet} onClick={e => e.stopPropagation()}>
-        <div style={styles.routeHeader}>
+      <div style={styles.sortSheet} onClick={e => e.stopPropagation()}>
+        <div style={styles.sheetHeader}>
           <div>
-            <div style={styles.routeTitle}>Day route</div>
-            <div style={styles.routeSub}>{dateLabel}</div>
+            <div style={styles.sheetTitle}>From your screenshots</div>
+            <div style={styles.sheetSub}>
+              {stage === "review"
+                ? "Check it over, then add what you want"
+                : "Read on your phone — nothing is uploaded"}
+            </div>
           </div>
-          <button style={styles.routeClose} onClick={onClose} aria-label="Close"><IconClose size={18} /></button>
+          <button style={styles.sheetClose} onClick={onClose} aria-label="Close"><IconClose size={18} /></button>
         </div>
 
-        <div style={styles.routeModes}>
-          {ROUTE_MODES.map(m => (
-            <button key={m.id} type="button"
-              style={{ ...styles.routeMode, ...(mode === m.id ? styles.routeModeOn : {}) }}
-              onClick={() => setMode(m.id)}>{m.label}</button>
-          ))}
-        </div>
-
-        <div style={styles.routeList}>
-          <div style={styles.routeHint}>
-            Tap a stop to leave it out. Tap the pencil if Google sends you somewhere odd.
-          </div>
-          {stops.map((s, i) => {
-            const off = dropped.has(s.id);
-            if (editing === s.id) {
-              return (
-                <div key={s.id} style={styles.routeStop}>
-                  <span style={{ ...styles.routeDot, background: (CAT[s.category] || CAT.misc).color }}>{i + 1}</span>
-                  <input autoFocus style={styles.routeEdit} value={draft}
-                    placeholder="What should Google search for?"
-                    onChange={e => setDraft(e.target.value)}
-                    onKeyDown={e => { if (e.key === "Enter") commitEdit(); if (e.key === "Escape") setEditing(null); }} />
-                  <button type="button" style={styles.routeEditSave} onClick={commitEdit}><IconCheck size={14} /></button>
-                </div>
-              );
-            }
-            return (
-              <div key={s.id} style={{ ...styles.routeStop, ...(off ? styles.routeStopOff : {}) }}>
-                <button type="button" onClick={() => toggle(s.id)} style={styles.routeStopMain}>
-                  <span style={{ ...styles.routeDot, background: off ? "#D6CFC5" : (CAT[s.category] || CAT.misc).color }}>{off ? "" : i + 1}</span>
-                  <span style={{ flex: 1, minWidth: 0, textAlign: "left" }}>
-                    <span style={styles.routeStopName}>
-                      {s.exact ? s.title : s.name}
-                      {s.exact && <span style={styles.routeExact}>exact</span>}
-                    </span>
-                    {!s.exact && s.name !== s.title && <span style={styles.routeStopFrom}>{s.title}</span>}
-                  </span>
-                  {s.time && <span style={styles.routeStopTime}>{s.time}</span>}
-                </button>
-                {!s.exact && (
-                  <button type="button" style={styles.routeEditBtn} onClick={() => startEdit(s)} aria-label="Fix this stop">
-                    <IconEdit size={13} />
-                  </button>
-                )}
+        <div style={styles.sortBody}>
+          {stage === "reading" && (
+            <div style={styles.scanWait}>
+              <div style={styles.scanStatus}>{status}…</div>
+              <div style={styles.scanBarOuter}><div style={{ ...styles.scanBarInner, width: Math.max(4, pct) + "%" }} /></div>
+              <div style={styles.scanHint}>
+                The first scan downloads the reader (about 10&nbsp;MB) and keeps it for next time.
               </div>
-            );
-          })}
-          {skipped > 0 && (
-            <div style={styles.routeSkipped}>
-              {skipped} idea{skipped === 1 ? "" : "s"} left out, {skipped === 1 ? "it has" : "they have"} no map link.
-              Routing {skipped === 1 ? "it" : "them"} would only guess.
             </div>
           )}
-        </div>
 
-        <div style={styles.routeFooter}>
-          {legs.length === 0 ? (
-            <div style={styles.routeEmpty}>Pick at least two stops.</div>
-          ) : (
+          {stage === "error" && (
+            <div style={styles.sortNote}><b>Couldn't read that.</b> {err}</div>
+          )}
+
+          {stage === "review" && drafts.length === 0 && (
+            <div style={styles.sortNote}>
+              <b>Nothing recognisable in there.</b> Screenshots of a confirmation email or
+              a booking page work best — a photo of a screen at an angle often doesn't.
+            </div>
+          )}
+
+          {stage === "review" && drafts.length > 0 && (
             <>
-              {legs.length > 1 && (
-                <div style={styles.routeSplitNote}>
-                  {isMobile ? "Phones only take five stops per link, so this opens in " : "This opens in "}
-                  {legs.length} parts.
+              <div style={styles.scanWarn}>
+                Dates usually come out right. Flight numbers, times and reference codes
+                often don't — worth a glance before you add them.
+              </div>
+
+              {drafts.map(d => {
+                const off = !!skip[d.id];
+                const cat = CAT[d.category] || CAT.misc;
+                return (
+                  <div key={d.id} style={{ ...styles.scanCard, ...(off ? styles.scanCardOff : {}), borderLeft: `3px solid ${cat.color}` }}>
+                    <div style={styles.scanCardTop}>
+                      <span style={{ display: "inline-flex", alignItems: "center", width: 18, height: 18, flexShrink: 0 }}>
+                        <CatIcon id={d.category} size={16} />
+                      </span>
+                      <input style={styles.scanTitle} value={d.title}
+                        placeholder="What is it?"
+                        onChange={e => patch(d.id, "title", e.target.value)} />
+                      <button type="button" style={styles.scanSkip}
+                        onClick={() => setSkip(s => ({ ...s, [d.id]: !s[d.id] }))}>
+                        {off ? "Add it" : "Leave out"}
+                      </button>
+                    </div>
+
+                    {!off && (
+                      <>
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 5, marginBottom: 8 }}>
+                          {CATEGORIES.map(c => (
+                            <button key={c.id} type="button"
+                              onClick={() => patch(d.id, "category", c.id)}
+                              style={{ ...styles.scanChip, background: d.category === c.id ? c.color + "26" : "#fff", borderColor: d.category === c.id ? c.color : "#EDE8E1", fontWeight: d.category === c.id ? 600 : 500 }}>
+                              {c.label}
+                            </button>
+                          ))}
+                        </div>
+
+                        <div style={styles.scanRow}>
+                          <label style={styles.scanField}>
+                            <span style={styles.scanLbl}>{d.category === "accommodation" ? "Check in" : "Date"}</span>
+                            <select style={styles.scanInput} value={d.date}
+                              onChange={e => patch(d.id, "date", e.target.value)}>
+                              <option value="">No date</option>
+                              {dateOptions(d.date).map(x => (
+                                <option key={x} value={x}>{fmtDate(x)}{(tripDates || []).includes(x) ? "" : " ⚠"}</option>
+                              ))}
+                            </select>
+                          </label>
+                          {d.category === "accommodation" ? (
+                            <label style={styles.scanField}>
+                              <span style={styles.scanLbl}>Check out</span>
+                              <select style={styles.scanInput} value={d.checkOut}
+                                onChange={e => patch(d.id, "checkOut", e.target.value)}>
+                                <option value="">Not set</option>
+                                {dateOptions(d.checkOut).map(x => (
+                                  <option key={x} value={x}>{fmtDate(x)}{(tripDates || []).includes(x) ? "" : " ⚠"}</option>
+                                ))}
+                              </select>
+                            </label>
+                          ) : (
+                            <label style={styles.scanField}>
+                              <span style={styles.scanLbl}>Time</span>
+                              <input style={styles.scanInput} type="time" value={d.time}
+                                onChange={e => patch(d.id, "time", e.target.value)} />
+                            </label>
+                          )}
+                        </div>
+
+                        {d.category === "flight" && (
+                          <div style={styles.scanRow}>
+                            <label style={styles.scanField}>
+                              <span style={styles.scanLbl}>Flight</span>
+                              <input style={styles.scanInput} value={d.flightNum}
+                                placeholder="e.g. SQ634"
+                                onChange={e => patch(d.id, "flightNum", e.target.value)} />
+                            </label>
+                            <label style={styles.scanField}>
+                              <span style={styles.scanLbl}>Lands</span>
+                              <input style={styles.scanInput} type="time" value={d.arrivalTime}
+                                onChange={e => patch(d.id, "arrivalTime", e.target.value)} />
+                            </label>
+                          </div>
+                        )}
+
+                        {(d.cost || d.notes) && (
+                          <div style={styles.scanExtra}>
+                            {d.cost ? `${d.currency} ${d.cost}` : ""}
+                            {d.cost && d.notes ? " · " : ""}
+                            {d.notes}
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                );
+              })}
+
+              {outside.length > 0 && (
+                <div style={styles.sortNote}>
+                  <b>{outside.length === 1 ? "One date falls" : `${outside.length} dates fall`} outside your trip</b>{" "}
+                  ({outside.map(fmtDate).join(", ")}), so {outside.length === 1 ? "it won't" : "they won't"} show on a day.
+                  {onWidenDates && newFrom && newTo && (
+                    <button type="button" style={styles.scanStretch}
+                      onClick={() => onWidenDates(newFrom, newTo)}>
+                      {replace ? "Set trip dates to " : "Stretch trip to "}
+                      {fmtDate(newFrom)} – {fmtDate(newTo)}
+                    </button>
+                  )}
                 </div>
               )}
-              <div style={{ display: "flex", gap: 8 }}>
-                {legs.map((leg, i) => (
-                  <a key={i} href={leg.url} target="_blank" rel="noopener noreferrer"
-                     style={{ ...styles.routeGo, ...(i > 0 ? styles.routeGoAlt : {}) }}>
-                    <IconMap size={15} /> {legs.length > 1 ? `Part ${i + 1}` : "Open in Google Maps"}
-                  </a>
-                ))}
-              </div>
+
+              <button type="button" style={styles.scanRawBtn} onClick={() => setShowRaw(v => !v)}>
+                {showRaw ? "Hide" : "Show"} what it read
+              </button>
+              {showRaw && <pre style={styles.scanRaw}>{raw}</pre>}
             </>
           )}
+        </div>
+
+        <div style={styles.sheetFooter}>
+          <button type="button"
+            style={{ ...styles.sheetGo, opacity: keeping.length ? 1 : .45 }}
+            disabled={!keeping.length}
+            onClick={() => onAdd(keeping)}>
+            {keeping.length
+              ? `Add ${keeping.length} to trip`
+              : stage === "reading" ? "Reading…" : "Nothing to add"}
+          </button>
         </div>
       </div>
     </div>
   );
 }
 
+function SortSheet({ ideas, tripDates, pace, onPace, resolving, onApply, onClose }) {
+  const plan = planDays(ideas, tripDates, pace);
+  const placed = plan.days.reduce((n, d) => n + d.slots.filter(s => s.idea).length, 0);
+  const pending = plan.pending || [];
+  const leftover = plan.unplaceable.length + pending.length
+    + plan.spilled.reduce((n, s) => n + s.items.length, 0)
+    + plan.dropped.reduce((n, s) => n + s.items.length, 0);
+  const busy = resolving > 0 || pending.length > 0;
+
+  return (
+    <div style={styles.overlay} onClick={onClose}>
+      <div style={styles.sortSheet} onClick={e => e.stopPropagation()}>
+        <div style={styles.sheetHeader}>
+          <div>
+            <div style={styles.sheetTitle}>Sort into days</div>
+            <div style={styles.sheetSub}>Groups your ideas by where they are</div>
+          </div>
+          <button style={styles.sheetClose} onClick={onClose} aria-label="Close"><IconClose size={18} /></button>
+        </div>
+
+        <div style={styles.sortBody}>
+          <div style={styles.sortLabel}>Places a day</div>
+          <div style={styles.paceRow}>
+            {[4, 6, 8].map(n => (
+              <button key={n} type="button"
+                style={{ ...styles.paceChip, ...(pace === n ? styles.paceChipOn : {}) }}
+                onClick={() => onPace(n)}>
+                <span style={{ ...styles.paceNum, color: pace === n ? "#fff" : "#1B2B4B" }}>{n}</span>
+                <span style={{ ...styles.paceName, color: pace === n ? "rgba(255,255,255,.8)" : "#6B7A90" }}>{PACE[n].label}</span>
+              </button>
+            ))}
+          </div>
+
+          <div style={styles.sortStats}>
+            <div style={styles.sortStat}><b style={styles.sortStatN}>{placed}</b><span style={styles.sortStatL}>to place</span></div>
+            <div style={styles.sortStat}><b style={styles.sortStatN}>{plan.areas}</b><span style={styles.sortStatL}>areas</span></div>
+            <div style={styles.sortStat}><b style={styles.sortStatN}>{plan.days.length}</b><span style={styles.sortStatL}>days used</span></div>
+            <div style={styles.sortStat}><b style={styles.sortStatN}>{leftover}</b><span style={styles.sortStatL}>stay in pool</span></div>
+          </div>
+
+          {plan.days.length > 0 && (
+            <div style={styles.sortPreview}>
+              {plan.days.map((d, i) => (
+                <div key={i} style={styles.sortPrevRow}>
+                  <span style={styles.sortPrevDay}>{fmtDate(d.date)}</span>
+                  <span style={styles.sortPrevArea}>
+                    {areaLabel(d.area, d.slots.filter(s => s.idea).length)}
+                    {d.part ? ` (${d.part} of ${d.of})` : ""}
+                  </span>
+                  <span style={styles.sortPrevN}>{d.slots.filter(s => s.idea).length}</span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {busy && (
+            <div style={styles.sortBusy}>
+              <IconClock size={13} /> Working out where {pending.length || resolving} place
+              {(pending.length || resolving) === 1 ? " is" : "s are"}. Give it a moment.
+            </div>
+          )}
+          {plan.unplaceable.length > 0 && (
+            <div style={styles.sortNote}>
+              <b>{plan.unplaceable.length} {plan.unplaceable.length === 1 ? "idea has" : "ideas have"} no map link,</b>{" "}
+              so Flokk can't tell where {plan.unplaceable.length === 1 ? "it is" : "they are"} and {plan.unplaceable.length === 1 ? "it stays" : "they stay"} in the pool.
+              {" "}{plan.unplaceable.slice(0, 4).map(i => i.title).join(", ")}
+              {plan.unplaceable.length > 4 ? ` and ${plan.unplaceable.length - 4} more` : ""}.
+            </div>
+          )}
+          {(plan.spilled.length > 0 || plan.dropped.length > 0) && (
+            <div style={styles.sortNote}>
+              <b>Some areas want more time than you have.</b>{" "}
+              {plan.spilled.concat(plan.dropped).map(s => `${areaLabel(s.area, s.items.length)} (${s.items.length})`).join(", ")}
+              {" "}won't fit and stay in the pool.
+            </div>
+          )}
+          {plan.days.length === 0 && !busy && plan.unplaceable.length === 0 && (
+            <div style={styles.sortNote}>
+              Nothing to sort yet. Add some ideas with map links first.
+            </div>
+          )}
+        </div>
+
+        <div style={styles.sheetFooter}>
+          <button type="button" style={{ ...styles.sheetGo, opacity: plan.days.length ? 1 : .45 }}
+            disabled={!plan.days.length}
+            onClick={() => onApply(plan)}>
+            <IconSparkle size={15} /> Sort {placed} into {plan.days.length} day{plan.days.length === 1 ? "" : "s"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ─── IdeaForm modal ───────────────────────────────────────────────────────────
 function IdeaForm({ idea, tripDates, travellers, onSave, onCancel }) {
   const [form, setForm] = useState(idea ? {
     title: "", category: "activity", date: "", checkOut: "", time: "",
@@ -1381,6 +2043,81 @@ const dashStyles = {
   upFooter: { padding: "14px 22px", paddingBottom: "calc(18px + env(safe-area-inset-bottom, 0px))", fontFamily: "'Inter',sans-serif", fontSize: 11.5, color: "#C9B8A8", textAlign: "center", flexShrink: 0 },
 };
 
+// ─── Trip date range picker ───────────────────────────────────────────────────
+// One field instead of two. Tap your first day, tap your last, done. Same
+// behaviour as the hotel night picker, except nothing is out of bounds and it
+// counts days rather than nights, because a trip is days.
+function TripDates({ start, end, onChange }) {
+  const today = new Date();
+  const iso = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  const anchor = start ? new Date(start + "T00:00:00") : today;
+  const [view, setView] = useState({ y: anchor.getFullYear(), m: anchor.getMonth() });
+
+  const shift = n => setView(v => {
+    const d = new Date(v.y, v.m + n, 1);
+    return { y: d.getFullYear(), m: d.getMonth() };
+  });
+
+  const tap = s => {
+    if (!start || end) { onChange(s, ""); return; }   // start a fresh range
+    if (s <= start) { onChange(s, ""); return; }       // tapped back, restart
+    onChange(start, s);                                 // close the range
+  };
+
+  const first = new Date(view.y, view.m, 1);
+  const lead = first.getDay();
+  const dim = new Date(view.y, view.m + 1, 0).getDate();
+  const cells = [...Array(lead).fill(null), ...Array.from({ length: dim }, (_, i) => new Date(view.y, view.m, i + 1))];
+
+  const days = start && end
+    ? Math.round((new Date(end + "T00:00:00") - new Date(start + "T00:00:00")) / 86400000) + 1
+    : 0;
+
+  return (
+    <div>
+      <div style={styles.calWrap}>
+        <div style={styles.tripCalHead}>
+          <button type="button" style={styles.tripCalNav} onClick={() => shift(-1)} aria-label="Previous month">‹</button>
+          <span style={styles.calMonth}>{first.toLocaleDateString("en-GB", { month: "long", year: "numeric" })}</span>
+          <button type="button" style={styles.tripCalNav} onClick={() => shift(1)} aria-label="Next month">›</button>
+        </div>
+        <div style={styles.calGrid}>
+          {["S", "M", "T", "W", "T", "F", "S"].map((d, i) => <div key={`dow${i}`} style={styles.calDow}>{d}</div>)}
+          {cells.map((d, i) => {
+            if (!d) return <div key={`b${i}`} />;
+            const s = iso(d);
+            const isIn = s === start;
+            const isOut = s === end;
+            const isMid = !!start && !!end && s > start && s < end;
+            return (
+              <button key={s} type="button" onClick={() => tap(s)}
+                style={{
+                  ...styles.calCell,
+                  ...(isMid ? styles.tripCellMid : {}),
+                  ...(isIn ? styles.tripCellIn : {}),
+                  ...(isOut ? styles.tripCellOut : {}),
+                  ...(isIn && isOut ? { borderRadius: 8 } : {}),
+                }}>
+                {d.getDate()}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+      <div style={styles.calFooter}>
+        <span style={styles.calSummary}>
+          {!start && "Tap the first day of your trip"}
+          {start && !end && `${fmtDate(start)} — now tap your last day`}
+          {start && end && `${fmtDate(start)} → ${fmtDate(end)} · ${days} day${days !== 1 ? "s" : ""}`}
+        </span>
+        {start && (
+          <button type="button" style={styles.calClear} onClick={() => onChange("", "")}>Clear</button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 // ─── TripSetup screen ─────────────────────────────────────────────────────────
 function TripSetup({ onDone, savedTrip, onResume, onCancel }) {
   const [name, setName] = useState("My Trip");
@@ -1417,15 +2154,9 @@ function TripSetup({ onDone, savedTrip, onResume, onCancel }) {
             <label style={styles.label}>Trip name</label>
             <input style={styles.input} value={name} onChange={e => setName(e.target.value)} placeholder="e.g. China 2026" />
           </div>
-          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            <div>
-              <label style={styles.label}>Start date</label>
-              <input style={styles.input} type="date" value={start} onChange={e => setStart(e.target.value)} />
-            </div>
-            <div>
-              <label style={styles.label}>End date</label>
-              <input style={styles.input} type="date" value={end} onChange={e => setEnd(e.target.value)} />
-            </div>
+          <div>
+            <label style={styles.label}>When are you going?</label>
+            <TripDates start={start} end={end} onChange={(s, e) => { setStart(s); setEnd(e); }} />
           </div>
           <div>
             <label style={styles.label}>Default currency</label>
@@ -2072,16 +2803,6 @@ function MapView({ trip, ideas }) {
             {/* Footer */}
             <div style={styles.mapDayFooter}>
               <span>{allStops.length} stop{allStops.length !== 1 ? "s" : ""}</span>
-              {(() => {
-                // Same rule as the Day Route sheet: linked places only.
-                const routable = dayRouteStops(ideas, date).map(s => s.value);
-                const legs = routeLegs(routable, "walking", 5);
-                return legs.length ? (
-                  <a href={legs[0].url} target="_blank" rel="noopener noreferrer" style={styles.storyMapBtn}>
-                    <IconMap size={13} /> Full day route
-                  </a>
-                ) : null;
-              })()}
             </div>
           </div>
         );
@@ -2256,12 +2977,71 @@ export default function TripPlanner() {
   const [tab, setTab] = useState("plan");
   const [showForm, setShowForm] = useState(false);
   const [editIdea, setEditIdea] = useState(null);
-  const [routeDay, setRouteDay] = useState(null);   // day whose route sheet is open
+  const [showSort, setShowSort] = useState(false);
+  const [scanFiles, setScanFiles] = useState(null);   // screenshots waiting to be read
+  const scanInputRef = useRef(null);
+  const [pace, setPace] = useState(DEFAULT_PACE);
+  const [beforeSort, setBeforeSort] = useState(null);   // one-tap undo
+  const [resolving, setResolving] = useState(0);        // links still being looked up
 
   // Stable, so the resolver effect doesn't restart on every render.
-  const handleResolved = useCallback((id, lat, lng) => {
-    setIdeas(prev => prev.map(i => String(i.id) === String(id) ? { ...i, lat, lng } : i));
+  // Coordinates let Flokk work out what's near what. An exact postal address
+  // goes into `place`, which is already what routing prefers, so a link that
+  // gives no coordinates still stops Google guessing.
+  const handleResolved = useCallback((id, hit) => {
+    if (!hit) return;
+    setIdeas(prev => prev.map(i => {
+      if (String(i.id) !== String(id)) return i;
+      const next = { ...i };
+      if (hit.lat !== null && hit.lng !== null) { next.lat = hit.lat; next.lng = hit.lng; }
+      if (hit.address && !(i.place || "").trim()) next.place = hit.address;
+      return next;
+    }));
   }, []);
+
+  // Work out where every pinned place actually is, for the whole trip, as soon
+  // as it loads. This used to live inside the day route sheet, which meant a
+  // trip you'd never opened a route for had no coordinates at all and couldn't
+  // be sorted. Runs quietly, a few at a time, and failing costs nothing.
+  const triedLinks = useRef(new Set());
+  const aliveRef = useRef(true);
+  useEffect(() => () => { aliveRef.current = false; }, []);
+  useEffect(() => {
+    const todo = ideas.filter(i =>
+      i.mapsUrl && (i.mapsUrl || "").trim() && !ideaCoords(i) && !triedLinks.current.has(i.id));
+    if (!todo.length) return;
+    todo.forEach(i => triedLinks.current.add(i.id));
+    setResolving(n => n + todo.length);
+    const queue = todo.slice();
+    // Three at a time. The cleanup deliberately does NOT cancel: this effect
+    // re-runs on every result, and cancelling there would kill the requests
+    // still in flight, which is how an earlier version resolved only half.
+    const worker = async () => {
+      while (queue.length && aliveRef.current) {
+        const it = queue.shift();
+        try {
+          const hit = await resolveMapLink(it.mapsUrl);
+          if (hit && aliveRef.current) handleResolved(it.id, hit);
+        } catch {}
+        if (aliveRef.current) setResolving(n => Math.max(0, n - 1));
+      }
+    };
+    Promise.all([worker(), worker(), worker()]);
+  }, [ideas, handleResolved]);
+
+  const applySort = useCallback((plan) => {
+    setIdeas(prev => {
+      setBeforeSort(prev);
+      return applyPlan(prev, plan);
+    });
+    setShowSort(false);
+  }, []);
+
+  const undoSort = useCallback(() => {
+    setIdeas(prev => beforeSort || prev);
+    setBeforeSort(null);
+  }, [beforeSort]);
+
   const [activeDay, setActiveDay] = useState(null);
   const [mobileView, setMobileView] = useState("pool"); // "pool" | "schedule"
   const [dragging, setDragging] = useState(null);
@@ -2452,6 +3232,20 @@ export default function TripPlanner() {
     setShowForm(false);
     setEditIdea(null);
     if (idea.date) setActiveDay(idea.date);
+  }, []);
+
+  // Ideas read off a screenshot. They behave exactly like ideas added by hand:
+  // a date the trip covers schedules them, anything else waits in the pool.
+  const addScanned = useCallback((list) => {
+    setIdeas(prev => [...list, ...prev]);
+    setScanFiles(null);
+    const landed = list.find(i => i.date && (trip?.dates || []).includes(i.date));
+    if (landed) setActiveDay(landed.date);
+  }, [trip]);
+
+  // A flight confirmation often knows the trip's real dates before the trip does.
+  const widenTrip = useCallback((start, end) => {
+    setTrip(t => ({ ...t, start, end, dates: dateRange(start, end) }));
   }, []);
 
   const deleteIdea = useCallback((id) => setIdeas(prev => prev.filter(i => i.id !== id)), []);
@@ -2695,25 +3489,26 @@ export default function TripPlanner() {
         `}</style>
 
       {/* Forms */}
+      {scanFiles && scanFiles.length > 0 && (
+        <ScanSheet files={scanFiles} tripDates={tripDates} currency={trip.currency}
+          onAdd={addScanned} onClose={() => setScanFiles(null)} onWidenDates={widenTrip} />
+      )}
       {(showForm || editIdea) && (
         <IdeaForm idea={editIdea} tripDates={tripDates} travellers={trip.travellers}
           onSave={saveIdea}
           onCancel={() => { setShowForm(false); setEditIdea(null); }} />
       )}
 
-      {routeDay && (() => {
-        const stops = dayRouteStops(ideas, routeDay);
-        return (
-          <DayRouteSheet
-            stops={stops}
-            skipped={stops.skipped || 0}
-            dateLabel={fmtDate(routeDay)}
-            isMobile={isMobile}
-            onFixStop={(id, text) => setIdeas(prev => prev.map(i => i.id === id ? { ...i, place: text } : i))}
-            onResolved={handleResolved}
-            onClose={() => setRouteDay(null)} />
-        );
-      })()}
+      {showSort && (
+        <SortSheet
+          ideas={ideas}
+          tripDates={tripDates}
+          pace={pace}
+          onPace={setPace}
+          resolving={resolving}
+          onApply={applySort}
+          onClose={() => setShowSort(false)} />
+      )}
 
       {/* Welcome banner for new visitors */}
       {showWelcomeBanner && screen === "dashboard" && (
@@ -2805,33 +3600,19 @@ export default function TripPlanner() {
                 <input style={styles.input} value={trip.name}
                   onChange={e => setTrip(t => ({ ...t, name: e.target.value }))} />
               </div>
-              <div style={{ display: "flex", gap: 10 }}>
-                <div style={{ flex: 1 }}>
-                  <label style={styles.label}>Start date</label>
-                  <input style={{ ...styles.input, marginTop: 6 }} type="date" value={trip.start}
-                    onChange={e => {
-                      const newStart = e.target.value;
-                      if (newStart && trip.end && newStart <= trip.end) {
-                        const newDates = dateRange(newStart, trip.end);
-                        setTrip(t => ({ ...t, start: newStart, dates: newDates }));
-                      } else {
-                        setTrip(t => ({ ...t, start: newStart }));
-                      }
-                    }} />
-                </div>
-                <div style={{ flex: 1 }}>
-                  <label style={styles.label}>End date</label>
-                  <input style={{ ...styles.input, marginTop: 6 }} type="date" value={trip.end}
-                    onChange={e => {
-                      const newEnd = e.target.value;
-                      if (trip.start && newEnd && trip.start <= newEnd) {
-                        const newDates = dateRange(trip.start, newEnd);
-                        setTrip(t => ({ ...t, end: newEnd, dates: newDates }));
-                      } else {
-                        setTrip(t => ({ ...t, end: newEnd }));
-                      }
-                    }} />
-                </div>
+              <div>
+                <label style={styles.label}>When are you going?</label>
+                <TripDates
+                  start={trip.start}
+                  end={trip.end}
+                  onChange={(s, e) => {
+                    // Keep trip.dates in step, since every day panel reads from it.
+                    if (s && e && s <= e) {
+                      setTrip(t => ({ ...t, start: s, end: e, dates: dateRange(s, e) }));
+                    } else {
+                      setTrip(t => ({ ...t, start: s, end: e }));
+                    }
+                  }} />
               </div>
               {trip.start && trip.end && trip.start <= trip.end && (
                 <div style={{ fontSize: 12, color: "#6B7A90", fontFamily: "'Inter',sans-serif", marginTop: -8 }}>
@@ -2941,7 +3722,28 @@ export default function TripPlanner() {
                 ))}
                 {poolIdeas.length === 0 && <div style={{ ...styles.emptyState, display: "flex", flexDirection: "column", alignItems: "center", gap: 8 }}><ActivityIcon size={34} />All ideas scheduled!</div>}
               </div>
-              <button style={{ ...styles.btnPrimary, width: "100%", marginTop: 12 }} onClick={() => setShowForm(true)}>+ Add Idea</button>
+              {beforeSort && (
+                <button style={styles.undoSort} onClick={undoSort}>
+                  Undo sort
+                </button>
+              )}
+              <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+                <button style={{ ...styles.btnPrimary, flex: 1 }} onClick={() => setShowForm(true)}>+ Add Idea</button>
+                <button style={styles.scanBtn} onClick={() => scanInputRef.current && scanInputRef.current.click()} title="Read a booking screenshot">
+                  <IconCamera size={16} />
+                </button>
+                <button style={styles.sortBtn} onClick={() => setShowSort(true)} title="Sort ideas into days">
+                  <IconSparkle size={16} /> Sort
+                </button>
+              </div>
+              <input ref={scanInputRef} type="file" accept="image/*" multiple style={{ display: "none" }}
+                onChange={e => {
+                  // Copy the list out first: clearing the input's value empties
+                  // the live FileList, and the sheet would open with nothing in it.
+                  const picked = Array.from(e.target.files || []);
+                  e.target.value = "";
+                  if (picked.length) setScanFiles(picked);
+                }} />
             </div>
 
             {/* Day Schedule */}
@@ -2968,12 +3770,6 @@ export default function TripPlanner() {
 
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12, flexShrink: 0 }}>
                   <div style={styles.dayTitle}>{activeDay ? fmtDate(activeDay) : "—"}</div>
-                  {activeDay && dayRouteStops(ideas, activeDay).length >= 2 && (
-                    <button style={{ ...styles.mapsBtn, display: "inline-flex", alignItems: "center", gap: 6, border: "none", cursor: "pointer" }}
-                      onClick={() => setRouteDay(activeDay)}>
-                      <IconMap size={14} /> Day Route
-                    </button>
-                  )}
                 </div>
 
                 <div style={{ flex: 1, overflowY: "auto", display: "flex", flexDirection: "column", gap: 0 }}>
@@ -3276,33 +4072,56 @@ const styles = {
 
   // Stay banner
   // Day route sheet
-  routeSheet: { background: "#FAF7F2", width: "100%", maxWidth: 480, maxHeight: "86dvh", borderRadius: 22, display: "flex", flexDirection: "column", overflow: "hidden", boxShadow: "0 12px 48px rgba(27,43,75,0.3)" },
-  routeHeader: { display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, padding: "20px 20px 14px", borderBottom: "1px solid #EDE8E1", flexShrink: 0 },
-  routeTitle: { fontFamily: "'Inter',sans-serif", fontSize: 18, fontWeight: 700, color: "#1B2B4B" },
-  routeSub: { fontFamily: "'Inter',sans-serif", fontSize: 12, color: "#6B7A90", marginTop: 3 },
-  routeClose: { background: "#F0EBE3", border: "none", borderRadius: 10, width: 32, height: 32, display: "inline-flex", alignItems: "center", justifyContent: "center", cursor: "pointer", color: "#1B2B4B", flexShrink: 0 },
-  routeModes: { display: "flex", gap: 6, padding: "12px 20px 4px", flexShrink: 0 },
-  routeMode: { flex: 1, padding: "9px 6px", borderRadius: 12, border: "1px solid #EDE8E1", background: "#fff", color: "#6B7A90", fontSize: 12.5, fontWeight: 600, fontFamily: "'Inter',sans-serif", cursor: "pointer" },
-  routeModeOn: { background: "#1B2B4B", color: "#fff", borderColor: "#1B2B4B" },
-  routeList: { overflowY: "auto", padding: "10px 20px 4px", display: "flex", flexDirection: "column", gap: 6 },
-  routeHint: { fontFamily: "'Inter',sans-serif", fontSize: 11, color: "#6B7A90", paddingBottom: 4 },
-  routeStop: { display: "flex", alignItems: "center", gap: 6, background: "#fff", border: "1px solid #EDE8E1", borderRadius: 12, padding: "8px 10px", width: "100%", fontFamily: "'Inter',sans-serif" },
-  routeStopMain: { display: "flex", alignItems: "center", gap: 10, flex: 1, minWidth: 0, background: "none", border: "none", padding: 0, cursor: "pointer", fontFamily: "'Inter',sans-serif" },
-  routeEditBtn: { background: "none", border: "none", cursor: "pointer", padding: "6px 4px", color: "#A79C8E", flexShrink: 0 },
-  routeEdit: { flex: 1, minWidth: 0, border: "1px solid #C9B8A8", borderRadius: 8, padding: "7px 9px", fontSize: 13, fontFamily: "'Inter',sans-serif", color: "#1B2B4B", background: "#FAF7F2" },
-  routeEditSave: { background: "#80906D", border: "none", borderRadius: 8, width: 30, height: 30, display: "inline-flex", alignItems: "center", justifyContent: "center", color: "#fff", cursor: "pointer", flexShrink: 0 },
-  routeExact: { fontSize: 9, fontWeight: 700, letterSpacing: "0.04em", textTransform: "uppercase", color: "#5E7A52", background: "#80906D22", borderRadius: 20, padding: "2px 6px", marginLeft: 6, verticalAlign: "middle" },
-  routeSkipped: { fontFamily: "'Inter',sans-serif", fontSize: 11, color: "#6B7A90", background: "#F0EBE3", borderRadius: 10, padding: "9px 11px", marginTop: 2, lineHeight: 1.5 },
-  routeStopOff: { background: "#F5F1EA", opacity: 0.55 },
-  routeDot: { width: 22, height: 22, borderRadius: "50%", color: "#fff", fontSize: 11, fontWeight: 700, display: "inline-flex", alignItems: "center", justifyContent: "center", flexShrink: 0 },
-  routeStopName: { display: "block", fontSize: 13.5, fontWeight: 600, color: "#1B2B4B", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
-  routeStopFrom: { display: "block", fontSize: 10.5, color: "#A79C8E", marginTop: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
-  routeStopTime: { fontSize: 11, color: "#6B7A90", flexShrink: 0 },
-  routeFooter: { padding: "14px 20px", paddingBottom: "calc(18px + env(safe-area-inset-bottom, 0px))", borderTop: "1px solid #EDE8E1", flexShrink: 0 },
-  routeSplitNote: { fontFamily: "'Inter',sans-serif", fontSize: 11, color: "#A8702F", marginBottom: 8 },
-  routeEmpty: { fontFamily: "'Inter',sans-serif", fontSize: 12.5, color: "#6B7A90", textAlign: "center", padding: "6px 0" },
-  routeGo: { flex: "1 1 0", minWidth: 0, display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 7, padding: "14px 10px", background: "#C85A2A", color: "#fff", borderRadius: 14, fontSize: 13.5, fontWeight: 700, fontFamily: "'Inter',sans-serif", textDecoration: "none", whiteSpace: "nowrap" },
-  routeGoAlt: { background: "#fff", color: "#C85A2A", border: "1.5px solid #E8CBBC" },
+  sheetHeader: { display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, padding: "20px 20px 14px", borderBottom: "1px solid #EDE8E1", flexShrink: 0 },
+  sheetTitle: { fontFamily: "'Inter',sans-serif", fontSize: 18, fontWeight: 700, color: "#1B2B4B" },
+  sheetSub: { fontFamily: "'Inter',sans-serif", fontSize: 12, color: "#6B7A90", marginTop: 3 },
+  sheetClose: { background: "#F0EBE3", border: "none", borderRadius: 10, width: 32, height: 32, display: "inline-flex", alignItems: "center", justifyContent: "center", cursor: "pointer", color: "#1B2B4B", flexShrink: 0 },
+  sheetFooter: { padding: "14px 20px", paddingBottom: "calc(18px + env(safe-area-inset-bottom, 0px))", borderTop: "1px solid #EDE8E1", flexShrink: 0 },
+  sheetGo: { flex: "1 1 0", minWidth: 0, display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 7, padding: "14px 10px", background: "#C85A2A", color: "#fff", borderRadius: 14, fontSize: 13.5, fontWeight: 700, fontFamily: "'Inter',sans-serif", textDecoration: "none", whiteSpace: "nowrap" },
+  // Sort into days
+  // Scan a booking screenshot
+  scanBtn: { flexShrink: 0, padding: "12px 13px", background: "#fff", color: "#1B2B4B", border: "1.5px solid #EDE8E1", borderRadius: 14, fontFamily: "'Inter',sans-serif", fontSize: 13.5, fontWeight: 700, cursor: "pointer", display: "inline-flex", alignItems: "center", gap: 6 },
+  scanWait: { padding: "26px 4px 10px", textAlign: "center" },
+  scanStatus: { fontFamily: "'Inter',sans-serif", fontSize: 14, fontWeight: 600, color: "#1B2B4B", marginBottom: 12 },
+  scanBarOuter: { height: 6, background: "#EDE8E1", borderRadius: 99, overflow: "hidden" },
+  scanBarInner: { height: "100%", background: "#C85A2A", borderRadius: 99, transition: "width .25s ease" },
+  scanHint: { fontFamily: "'Inter',sans-serif", fontSize: 11.5, color: "#6B7A90", marginTop: 12, lineHeight: 1.5 },
+  scanWarn: { fontFamily: "'Inter',sans-serif", fontSize: 11.5, lineHeight: 1.5, color: "#1B2B4B", background: "#F5E88255", border: "1px solid #F5E882", borderRadius: 10, padding: "9px 11px", marginBottom: 12 },
+  scanCard: { background: "#fff", border: "1px solid #EDE8E1", borderRadius: 12, padding: 11, marginBottom: 9 },
+  scanCardOff: { opacity: .5 },
+  scanCardTop: { display: "flex", alignItems: "center", gap: 7, marginBottom: 9 },
+  scanTitle: { flex: 1, minWidth: 0, border: "none", borderBottom: "1px solid #EDE8E1", background: "transparent", fontFamily: "'Inter',sans-serif", fontSize: 13.5, fontWeight: 600, color: "#1B2B4B", padding: "3px 1px", outline: "none" },
+  scanSkip: { flexShrink: 0, background: "transparent", border: "none", color: "#6B7A90", fontFamily: "'Inter',sans-serif", fontSize: 11, fontWeight: 600, cursor: "pointer", textDecoration: "underline", padding: 2 },
+  scanChip: { padding: "4px 8px", borderRadius: 99, border: "1px solid #EDE8E1", fontFamily: "'Inter',sans-serif", fontSize: 11, color: "#1B2B4B", cursor: "pointer" },
+  scanRow: { display: "flex", gap: 8, marginBottom: 7 },
+  scanField: { flex: 1, minWidth: 0, display: "block" },
+  scanLbl: { display: "block", fontFamily: "'Inter',sans-serif", fontSize: 10, textTransform: "uppercase", letterSpacing: ".6px", color: "#6B7A90", marginBottom: 3 },
+  scanInput: { width: "100%", boxSizing: "border-box", padding: "7px 8px", borderRadius: 9, border: "1px solid #EDE8E1", background: "#FAF7F2", fontFamily: "'Inter',sans-serif", fontSize: 12.5, color: "#1B2B4B" },
+  scanExtra: { fontFamily: "'Inter',sans-serif", fontSize: 11, color: "#6B7A90", marginTop: 3 },
+  scanStretch: { display: "block", marginTop: 8, padding: "7px 11px", background: "#1B2B4B", color: "#fff", border: "none", borderRadius: 9, fontFamily: "'Inter',sans-serif", fontSize: 11.5, fontWeight: 700, cursor: "pointer" },
+  scanRawBtn: { marginTop: 4, background: "transparent", border: "none", color: "#C85A2A", fontFamily: "'Inter',sans-serif", fontSize: 11.5, fontWeight: 600, cursor: "pointer", textDecoration: "underline", padding: 2 },
+  scanRaw: { marginTop: 7, maxHeight: 190, overflow: "auto", background: "#FAF7F2", border: "1px solid #EDE8E1", borderRadius: 9, padding: 9, fontFamily: "ui-monospace,SFMono-Regular,Menlo,monospace", fontSize: 10.5, lineHeight: 1.5, color: "#6B7A90", whiteSpace: "pre-wrap", wordBreak: "break-word" },
+  sortBtn: { flexShrink: 0, padding: "12px 15px", background: "#1B2B4B", color: "#fff", border: "none", borderRadius: 14, fontFamily: "'Inter',sans-serif", fontSize: 13.5, fontWeight: 700, cursor: "pointer", display: "inline-flex", alignItems: "center", gap: 6 },
+  undoSort: { width: "100%", marginTop: 10, padding: "9px", background: "none", border: "1.5px dashed #C9B8A8", borderRadius: 12, color: "#6B7A90", fontFamily: "'Inter',sans-serif", fontSize: 12, fontWeight: 600, cursor: "pointer" },
+  sortSheet: { background: "#FAF7F2", width: "100%", maxWidth: 480, maxHeight: "88dvh", borderRadius: 22, display: "flex", flexDirection: "column", overflow: "hidden", boxShadow: "0 12px 48px rgba(27,43,75,0.3)" },
+  sortBody: { overflowY: "auto", padding: "14px 20px 6px" },
+  sortLabel: { fontFamily: "'Inter',sans-serif", fontSize: 11, fontWeight: 700, letterSpacing: "0.06em", textTransform: "uppercase", color: "#6B7A90", marginBottom: 8 },
+  paceRow: { display: "flex", gap: 7, marginBottom: 16 },
+  paceChip: { flex: 1, padding: "10px 6px", borderRadius: 13, border: "1.5px solid #EDE8E1", background: "#fff", cursor: "pointer", fontFamily: "'Inter',sans-serif", display: "flex", flexDirection: "column", alignItems: "center", gap: 2 },
+  paceChipOn: { background: "#1B2B4B", borderColor: "#1B2B4B" },
+  paceNum: { fontSize: 17, fontWeight: 700 },
+  paceName: { fontSize: 10, fontWeight: 600, letterSpacing: "0.04em", textTransform: "uppercase" },
+  sortStats: { display: "grid", gridTemplateColumns: "repeat(4,1fr)", gap: 1, background: "#EDE8E1", border: "1px solid #EDE8E1", borderRadius: 13, overflow: "hidden", marginBottom: 14 },
+  sortStat: { background: "#fff", padding: "10px 4px", textAlign: "center" },
+  sortStatN: { display: "block", fontSize: 18, fontWeight: 700, color: "#1B2B4B", fontFamily: "'Inter',sans-serif", lineHeight: 1.2 },
+  sortStatL: { display: "block", fontSize: 9, fontWeight: 600, letterSpacing: "0.04em", textTransform: "uppercase", color: "#6B7A90", marginTop: 2, fontFamily: "'Inter',sans-serif" },
+  sortPreview: { background: "#fff", border: "1px solid #EDE8E1", borderRadius: 13, overflow: "hidden", marginBottom: 12 },
+  sortPrevRow: { display: "flex", alignItems: "center", gap: 10, padding: "9px 12px", borderBottom: "1px solid #F4EFE7", fontFamily: "'Inter',sans-serif" },
+  sortPrevDay: { fontSize: 11.5, color: "#6B7A90", width: 86, flexShrink: 0 },
+  sortPrevArea: { fontSize: 13, fontWeight: 600, color: "#1B2B4B", flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+  sortPrevN: { fontSize: 11, color: "#fff", background: "#80906D", borderRadius: 20, padding: "2px 8px", fontWeight: 700, flexShrink: 0 },
+  sortBusy: { display: "flex", alignItems: "center", gap: 7, background: "#DA9C4118", border: "1px solid #DA9C4140", borderRadius: 12, padding: "10px 12px", fontSize: 11.5, color: "#A8702F", fontWeight: 600, lineHeight: 1.5, marginBottom: 10, fontFamily: "'Inter',sans-serif" },
+  sortNote: { background: "#F0EBE3", borderRadius: 12, padding: "10px 12px", fontSize: 11.5, color: "#6B7A90", lineHeight: 1.55, marginBottom: 10, fontFamily: "'Inter',sans-serif" },
 
   stayBanner: { background: "#80906D14", border: "1px solid #80906D33", borderLeft: "3px solid #80906D", borderRadius: 12, padding: "12px 16px", marginBottom: 8, display: "flex", alignItems: "center", gap: 10 },
   // Paste-first capture feedback
@@ -3324,6 +4143,11 @@ const styles = {
   calFooter: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 8 },
   calSummary: { fontSize: 12, color: "#1B2B4B", fontFamily: "'Inter',sans-serif", fontWeight: 500 },
   calClear: { background: "none", border: "none", color: "#6B7A90", fontSize: 11, cursor: "pointer", textDecoration: "underline", fontFamily: "'Inter',sans-serif", padding: 4 },
+  tripCalHead: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 },
+  tripCalNav: { background: "none", border: "none", color: "#6B7A90", fontSize: 22, lineHeight: 1, cursor: "pointer", padding: "2px 12px", fontFamily: "'Inter',sans-serif", borderRadius: 8 },
+  tripCellMid: { background: "#C85A2A22", borderRadius: 0 },
+  tripCellIn: { background: "#C85A2A", color: "#fff", fontWeight: 700, borderRadius: "8px 0 0 8px" },
+  tripCellOut: { background: "#C85A2A", color: "#fff", fontWeight: 700, borderRadius: "0 8px 8px 0" },
 
   checkoutLine: { display: "flex", alignItems: "center", gap: 8, background: "#fff", border: "1px dashed #DDD5CA", borderRadius: 10, padding: "7px 12px", marginBottom: 8 },
   checkoutDot: { width: 6, height: 6, borderRadius: "50%", background: "#80906D", flexShrink: 0 },
